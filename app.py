@@ -1,91 +1,132 @@
-import streamlit as st
-import numpy as np
+import json
+import os
+import zipfile
+from pathlib import Path
+from urllib.request import urlretrieve
+
 import cv2
 import joblib
 import lightgbm as lgb
+import numpy as np
+import streamlit as st
 from skimage.feature import hog, local_binary_pattern
-from pathlib import Path
-import urllib.request
-import zipfile
 
-st.set_page_config(page_title="AI Produce Grading", page_icon="🍎", layout="centered")
-
+# Direct GitHub Release asset URL provided by the project owner.
+MODEL_ZIP_URL = "https://github.com/13-pooja/Produce-Grading-LightGBM/releases/download/v1.0/lightbgm.model.file.zip"
 MODEL_DIR = Path("model_files")
-MODEL_DIR.mkdir(exist_ok=True)
-MODEL_PATH = MODEL_DIR / "lightgbm_model.txt"
-ENCODER_PATH = MODEL_DIR / "label_encoder.joblib"
-MODEL_ZIP_URL = "https://github.com/user-attachments/files/36385796/lightgbm_model.zip"
+MODEL_ZIP_PATH = MODEL_DIR / "lightgbm_model.zip"
 
-IMG_SIZE = 128
+IMG_SIZE = (128, 128)
 HSV_BINS = (16, 4, 4)
 LBP_SCALES = [(8, 1), (24, 3)]
 
-@st.cache_resource
+
+def find_file(root: Path, filename: str) -> Path:
+    matches = list(root.rglob(filename))
+    if not matches:
+        raise FileNotFoundError(f"{filename} was not found inside the downloaded ZIP.")
+    return matches[0]
+
+
+@st.cache_resource(show_spinner="Downloading and loading the grading model...")
 def load_artifacts():
-    if not MODEL_PATH.exists() or not ENCODER_PATH.exists():
-        zip_path = MODEL_DIR / "lightgbm_model.zip"
-        urllib.request.urlretrieve(MODEL_ZIP_URL, zip_path)
-        with zipfile.ZipFile(zip_path, "r") as archive:
-            archive.extractall(MODEL_DIR)
-    model_file = next(MODEL_DIR.rglob("lightgbm_model.txt"), None)
-    encoder_file = next(MODEL_DIR.rglob("label_encoder.joblib"), None)
-    if model_file is None or encoder_file is None:
-        raise FileNotFoundError("Release ZIP must contain lightgbm_model.txt and label_encoder.joblib.")
-    return lgb.Booster(model_file=str(model_file)), joblib.load(encoder_file)
+    MODEL_DIR.mkdir(parents=True, exist_ok=True)
 
-def extract_features(img_bgr):
-    img = cv2.resize(img_bgr, (IMG_SIZE, IMG_SIZE), interpolation=cv2.INTER_AREA)
-    hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
-    colour = cv2.calcHist([hsv], [0, 1, 2], None, list(HSV_BINS), [0, 180, 0, 256, 0, 256]).ravel()
-    colour /= colour.sum()
-    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-    texture = []
+    if not MODEL_ZIP_PATH.exists():
+        urlretrieve(MODEL_ZIP_URL, MODEL_ZIP_PATH)
+
+    extract_dir = MODEL_DIR / "extracted"
+    extract_dir.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(MODEL_ZIP_PATH, "r") as archive:
+        archive.extractall(extract_dir)
+
+    model_path = find_file(extract_dir, "lightgbm_model.txt")
+    encoder_path = find_file(extract_dir, "label_encoder.joblib")
+
+    model = lgb.Booster(model_file=str(model_path))
+    label_encoder = joblib.load(encoder_path)
+
+    config_path = next(iter(extract_dir.rglob("config.json")), None)
+    config = {}
+    if config_path:
+        with open(config_path, "r", encoding="utf-8") as file:
+            config = json.load(file)
+
+    return model, label_encoder, config
+
+
+def extract_features(image_bytes: bytes) -> np.ndarray:
+    data = np.frombuffer(image_bytes, np.uint8)
+    image = cv2.imdecode(data, cv2.IMREAD_COLOR)
+    if image is None:
+        raise ValueError("Could not read this image. Please upload a JPG or PNG image.")
+
+    image = cv2.resize(image, IMG_SIZE)
+    features = []
+
+    # HSV histogram features
+    hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
+    hist = cv2.calcHist([hsv], [0, 1, 2], None, list(HSV_BINS),
+                        [0, 180, 0, 256, 0, 256])
+    hist = cv2.normalize(hist, hist).flatten()
+    features.extend(hist)
+
+    # Local Binary Pattern features
+    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
     for points, radius in LBP_SCALES:
-        codes = local_binary_pattern(gray, points, radius, method="uniform")
-        hist = np.bincount(codes.astype(int).ravel(), minlength=points + 2).astype(np.float32)
-        texture.append(hist / hist.sum())
-    shape = hog(gray, orientations=9, pixels_per_cell=(16, 16), cells_per_block=(2, 2), block_norm="L2-Hys", feature_vector=True)
-    return np.concatenate([colour, *texture, shape]).astype(np.float32)
+        lbp = local_binary_pattern(gray, points, radius, method="uniform")
+        bins = points + 2
+        hist_lbp, _ = np.histogram(lbp.ravel(), bins=bins,
+                                   range=(0, bins), density=True)
+        features.extend(hist_lbp)
 
+    # HOG features (same settings as the training notebook)
+    hog_features = hog(
+        gray,
+        orientations=9,
+        pixels_per_cell=(16, 16),
+        cells_per_block=(2, 2),
+        block_norm="L2-Hys",
+        feature_vector=True,
+    )
+    features.extend(hog_features)
+
+    return np.asarray(features, dtype=np.float32).reshape(1, -1)
+
+
+st.set_page_config(page_title="AI Produce Grading", page_icon="🍎", layout="centered")
 st.title("🍎 AI-Based Agricultural Produce Grading")
-st.caption("LightGBM + HSV, LBP and HOG feature extraction")
-st.write("Upload a clear fruit or vegetable image to classify it as Fresh or Rotten.")
+st.write("Upload an image of a fruit or vegetable to predict its produce type and quality.")
 
-try:
-    with st.spinner("Loading trained model..."):
-        model, encoder = load_artifacts()
-except Exception as error:
-    st.error(f"Could not load the model: {error}")
-    st.info("Check that the GitHub Release ZIP contains both required model files.")
-    st.stop()
+uploaded_file = st.file_uploader("Choose a produce image", type=["jpg", "jpeg", "png"])
 
-uploaded_file = st.file_uploader("Choose an image", type=["jpg", "jpeg", "png", "webp", "bmp"])
-if uploaded_file:
-    image_bytes = np.frombuffer(uploaded_file.getvalue(), np.uint8)
-    image_bgr = cv2.imdecode(image_bytes, cv2.IMREAD_COLOR)
-    if image_bgr is None:
-        st.error("Image could not be read. Please choose another image.")
-    else:
-        st.image(cv2.cvtColor(image_bgr, cv2.COLOR_BGR2RGB), caption="Uploaded image", use_container_width=True)
-        if st.button("Grade Produce", type="primary", use_container_width=True):
-            with st.spinner("Analysing image..."):
-                probabilities = model.predict(extract_features(image_bgr)[None, :])[0]
-                best = int(np.argmax(probabilities))
-                predicted_class = str(encoder.inverse_transform([best])[0])
-                condition = "Fresh" if predicted_class.startswith("Fresh") else "Rotten"
-                produce = predicted_class[len(condition):]
-                confidence = float(probabilities[best])
-            st.subheader("Prediction Result")
-            col1, col2 = st.columns(2)
-            col1.metric("Produce", produce)
-            col2.metric("Condition", condition)
-            st.metric("Model confidence", f"{confidence:.2%}")
-            st.progress(confidence)
-            if condition == "Fresh":
-                st.success(f"Predicted class: {predicted_class}")
+if uploaded_file is not None:
+    st.image(uploaded_file, caption="Uploaded image", use_container_width=True)
+
+    if st.button("Grade Produce", type="primary"):
+        try:
+            model, label_encoder, _ = load_artifacts()
+            features = extract_features(uploaded_file.getvalue())
+
+            probabilities = model.predict(features)
+            if probabilities.ndim == 2 and probabilities.shape[1] > 1:
+                predicted_index = int(np.argmax(probabilities[0]))
+                confidence = float(np.max(probabilities[0]))
             else:
-                st.warning(f"Predicted class: {predicted_class}")
-            st.caption("Confidence is not calibrated. The model always selects one of its 20 trained classes, even for unfamiliar images. This is an academic demonstration, not a food-safety guarantee.")
+                predicted_index = int(np.rint(probabilities.ravel()[0]))
+                confidence = None
 
-st.divider()
-st.caption("Academic project demonstration | LightGBM image classification")
+            prediction = label_encoder.inverse_transform([predicted_index])[0]
+            st.success(f"Prediction: **{prediction}**")
+            if confidence is not None:
+                st.metric("Model confidence", f"{confidence * 100:.2f}%")
+
+            text_prediction = str(prediction).lower()
+            if "fresh" in text_prediction or "good" in text_prediction:
+                st.info("Quality: Fresh / Good")
+            elif "rotten" in text_prediction or "bad" in text_prediction:
+                st.warning("Quality: Rotten / Bad")
+
+        except Exception as error:
+            st.error(f"Unable to grade this image: {error}")
+            st.info("Please check that the ZIP release contains both lightgbm_model.txt and label_encoder.joblib.")
